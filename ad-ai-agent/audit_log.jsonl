@@ -1,0 +1,2 @@
+﻿{"timestamp":"2026-09-07T13:33:38Z","user":"KARANTH\\Administrator","issue_title":"Assign Subnet 192.168.99.0/24 to Branch-Office","risk_level":"MEDIUM","dry_run":true,"command":"Set-ADReplicationSubnet -Identity \u0027192.168.99.0/24\u0027 -Site \u0027Branch-Office\u0027","status":"PENDING"}
+{"timestamp":"2026-09-07T13:33:49Z","user":"KARANTH\\Administrator","issue_title":"Manual Remediation Task","risk_level":"MEDIUM","dry_run":true,"command":"Write-Output \u0027Simulated Action Execution\u0027","status":"DRY_RUN_COMPLETED"}

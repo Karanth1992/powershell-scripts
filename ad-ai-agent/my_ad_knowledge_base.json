@@ -1,0 +1,146 @@
+{
+    "collected_at":  "2026-09-07T13:36:47Z",
+    "forest_name":  "Karanth.Lab",
+    "domains":  [
+                    {
+                        "domain_name":  "Karanth.Lab",
+                        "domain_mode":  10,
+                        "parent_domain":  null
+                    }
+                ],
+    "fsmo_roles":  {
+                       "schema_master":  "DC-1.Karanth.Lab",
+                       "domain_naming_master":  "DC-1.Karanth.Lab",
+                       "pdc_emulator":  "DC-1.Karanth.Lab",
+                       "rid_master":  "DC-1.Karanth.Lab",
+                       "infrastructure_master":  "DC-1.Karanth.Lab"
+                   },
+    "domain_controllers":  [
+                               {
+                                   "name":  "DC-1",
+                                   "hostname":  "DC-1.Karanth.Lab",
+                                   "domain":  "Karanth.Lab",
+                                   "site":  "Chennai",
+                                   "ipv4_address":  "10.0.10.20",
+                                   "is_global_catalog":  true,
+                                   "operating_system":  "Windows Server 2025 Standard Evaluation",
+                                   "fsmo_roles_held":  [
+                                                           "SchemaMaster",
+                                                           "DomainNamingMaster",
+                                                           "PDCEmulator",
+                                                           "RIDMaster",
+                                                           "InfrastructureMaster"
+                                                       ]
+                               },
+                               {
+                                   "name":  "DC-2",
+                                   "hostname":  "DC-2.Karanth.Lab",
+                                   "domain":  "Karanth.Lab",
+                                   "site":  "Bangalore",
+                                   "ipv4_address":  "10.0.20.20",
+                                   "is_global_catalog":  true,
+                                   "operating_system":  "Windows Server 2025 Standard Evaluation",
+                                   "fsmo_roles_held":  {
+
+                                                       }
+                               }
+                           ],
+    "sites":  [
+                  {
+                      "name":  "Chennai",
+                      "subnets":  [
+                                      "10.0.10.0/24"
+                                  ]
+                  },
+                  {
+                      "name":  "Bangalore",
+                      "subnets":  [
+                                      "10.0.20.0/24"
+                                  ]
+                  },
+                  {
+                      "name":  "Mangalore",
+                      "subnets":  [
+                                      "10.0.30.0/24"
+                                  ]
+                  }
+              ],
+    "subnets":  [
+                    {
+                        "name":  "10.0.10.0/24",
+                        "site":  "Chennai"
+                    },
+                    {
+                        "name":  "10.0.20.0/24",
+                        "site":  "Bangalore"
+                    },
+                    {
+                        "name":  "10.0.30.0/24",
+                        "site":  "Mangalore"
+                    }
+                ],
+    "replication_links":  [
+                              {
+                                  "name":  "DEFAULTIPSITELINK",
+                                  "cost":  100,
+                                  "replication_interval_minutes":  15,
+                                  "sites_included":  [
+                                                         "Mangalore",
+                                                         "Bangalore",
+                                                         "Chennai"
+                                                     ]
+                              },
+                              {
+                                  "name":  "CHN-BNG",
+                                  "cost":  100,
+                                  "replication_interval_minutes":  15,
+                                  "sites_included":  [
+                                                         "Bangalore",
+                                                         "Chennai"
+                                                     ]
+                              },
+                              {
+                                  "name":  "BNG-MNG",
+                                  "cost":  100,
+                                  "replication_interval_minutes":  15,
+                                  "sites_included":  [
+                                                         "Mangalore",
+                                                         "Bangalore"
+                                                     ]
+                              },
+                              {
+                                  "name":  "CHN-MNG",
+                                  "cost":  100,
+                                  "replication_interval_minutes":  15,
+                                  "sites_included":  [
+                                                         "Mangalore",
+                                                         "Chennai"
+                                                     ]
+                              }
+                          ],
+    "privileged_groups":  [
+                              {
+                                  "group_name":  "Domain Admins",
+                                  "distinguished_name":  "CN=Domain Admins,CN=Users,DC=Karanth,DC=Lab",
+                                  "members":  [
+                                                  "Administrator"
+                                              ]
+                              },
+                              {
+                                  "group_name":  "Enterprise Admins",
+                                  "distinguished_name":  "CN=Enterprise Admins,CN=Users,DC=Karanth,DC=Lab",
+                                  "members":  [
+                                                  "KSR.Karanth",
+                                                  "Administrator"
+                                              ]
+                              },
+                              {
+                                  "group_name":  "Schema Admins",
+                                  "distinguished_name":  "CN=Schema Admins,CN=Users,DC=Karanth,DC=Lab",
+                                  "members":  [
+                                                  "KSR.Karanth",
+                                                  "Administrator"
+                                              ]
+                              }
+                          ]
+}

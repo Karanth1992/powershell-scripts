@@ -1,0 +1,79 @@
+{
+  "collected_at": "2026-09-07T12:00:00Z",
+  "forest_name": "corp.contoso.com",
+  "domains": [
+    {
+      "domain_name": "corp.contoso.com",
+      "domain_mode": "Windows2016Domain",
+      "parent_domain": null
+    }
+  ],
+  "fsmo_roles": {
+    "schema_master": "dc01.corp.contoso.com",
+    "domain_naming_master": "dc01.corp.contoso.com",
+    "pdc_emulator": "dc01.corp.contoso.com",
+    "rid_master": "dc01.corp.contoso.com",
+    "infrastructure_master": "dc01.corp.contoso.com"
+  },
+  "domain_controllers": [
+    {
+      "name": "DC01",
+      "hostname": "dc01.corp.contoso.com",
+      "domain": "corp.contoso.com",
+      "site": "Headquarters",
+      "ipv4_address": "10.0.1.10",
+      "is_global_catalog": true,
+      "operating_system": "Windows Server 2022 Datacenter",
+      "fsmo_roles_held": ["SchemaMaster", "DomainNamingMaster", "PDCEmulator", "RIDMaster", "InfrastructureMaster"]
+    },
+    {
+      "name": "DC02",
+      "hostname": "dc02.corp.contoso.com",
+      "domain": "corp.contoso.com",
+      "site": "Branch-Office",
+      "ipv4_address": "10.0.2.10",
+      "is_global_catalog": true,
+      "operating_system": "Windows Server 2019 Standard",
+      "fsmo_roles_held": []
+    }
+  ],
+  "sites": [
+    {
+      "name": "Headquarters",
+      "subnets": ["10.0.1.0/24"]
+    },
+    {
+      "name": "Branch-Office",
+      "subnets": ["10.0.2.0/24"]
+    }
+  ],
+  "subnets": [
+    {
+      "name": "10.0.1.0/24",
+      "site": "Headquarters"
+    },
+    {
+      "name": "10.0.2.0/24",
+      "site": "Branch-Office"
+    },
+    {
+      "name": "192.168.99.0/24",
+      "site": "Unassigned"
+    }
+  ],
+  "replication_links": [
+    {
+      "name": "HQ-Branch-Link",
+      "cost": 100,
+      "replication_interval_minutes": 15,
+      "sites_included": ["Headquarters", "Branch-Office"]
+    }
+  ],
+  "privileged_groups": [
+    {
+      "group_name": "Domain Admins",
+      "distinguished_name": "CN=Domain Admins,CN=Users,DC=corp,DC=contoso,DC=com",
+      "members": ["Administrator", "j.doe_admin"]
+    }
+  ]
+}

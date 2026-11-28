@@ -1,0 +1,35 @@
+{
+  "collected_at": "2026-09-07T12:05:00Z",
+  "target_server": "dc02.corp.contoso.com",
+  "replication_summary": [
+    {
+      "target_dc": "dc02.corp.contoso.com",
+      "total_links": 4,
+      "fails": 2,
+      "percent_fail": 50.0,
+      "last_error": "The RPC server is unavailable. (1722)"
+    }
+  ],
+  "dcdiag_checks": [
+    {
+      "test_name": "Connectivity",
+      "passed": true,
+      "output_snippet": "Passed test Connectivity"
+    },
+    {
+      "test_name": "Replications",
+      "passed": false,
+      "output_snippet": "Failed test Replications"
+    }
+  ],
+  "event_alerts": [
+    {
+      "time_created": "2026-09-07T11:45:00Z",
+      "log_name": "Directory Service",
+      "event_id": 1311,
+      "level": "Error",
+      "source": "NTDS KCC",
+      "message": "The Knowledge Consistency Checker (KCC) detected that high latency is breaking site link topology."
+    }
+  ]
+}

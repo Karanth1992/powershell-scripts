@@ -1,0 +1,8 @@
+{
+  "issue_title": "Assign Subnet 192.168.99.0/24 to Branch-Office",
+  "target_component": "Subnet-192.168.99.0/24",
+  "risk_level": "MEDIUM",
+  "impact_analysis": "Remediation action affecting Subnet-192.168.99.0/24.",
+  "ps_action_cmdlet": "Set-ADReplicationSubnet -Identity '192.168.99.0/24' -Site 'Branch-Office'",
+  "ps_rollback_cmdlet": "Set-ADReplicationSubnet -Identity '192.168.99.0/24' -Site $null"
+}

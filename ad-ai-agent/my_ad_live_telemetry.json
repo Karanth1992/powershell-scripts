@@ -1,0 +1,30 @@
+{
+  "collected_at": "2026-09-07T19:57:21Z",
+  "target_server": "DC-2.Karanth.Lab",
+  "replication_summary": [
+    {
+      "target_dc": "DC-2.Karanth.Lab",
+      "total_links": 4,
+      "fails": 3,
+      "percent_fail": 75.0,
+      "last_error": "The RPC server is unavailable. (1722)"
+    }
+  ],
+  "dcdiag_checks": [
+    {
+      "test_name": "Replications",
+      "passed": false,
+      "output_snippet": "Failed test Replications on DC-2.Karanth.Lab"
+    }
+  ],
+  "event_alerts": [
+    {
+      "time_created": "2026-09-07T19:57:21Z",
+      "log_name": "Directory Service",
+      "event_id": 1311,
+      "level": "Error",
+      "source": "NTDS KCC",
+      "message": "The Knowledge Consistency Checker (KCC) detected that site link topology is broken."
+    }
+  ]
+}

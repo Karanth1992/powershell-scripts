@@ -1,0 +1,138 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ActiveDirectoryKnowledgeBase",
+  "type": "object",
+  "required": [
+    "collected_at",
+    "forest_name",
+    "domains",
+    "domain_controllers",
+    "sites",
+    "subnets",
+    "fsmo_roles",
+    "replication_links"
+  ],
+  "properties": {
+    "collected_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 timestamp of baseline discovery snapshot."
+    },
+    "forest_name": {
+      "type": "string",
+      "description": "Root Active Directory forest DNS name."
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["domain_name", "domain_mode"],
+        "properties": {
+          "domain_name": { "type": "string" },
+          "domain_mode": { "type": "string" },
+          "parent_domain": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "fsmo_roles": {
+      "type": "object",
+      "required": ["schema_master", "domain_naming_master", "pdc_emulator", "rid_master", "infrastructure_master"],
+      "properties": {
+        "schema_master": { "type": "string" },
+        "domain_naming_master": { "type": "string" },
+        "pdc_emulator": { "type": "string" },
+        "rid_master": { "type": "string" },
+        "infrastructure_master": { "type": "string" }
+      }
+    },
+    "domain_controllers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "hostname", "site", "ipv4_address", "is_global_catalog", "operating_system"],
+        "properties": {
+          "name": { "type": "string" },
+          "hostname": { "type": "string" },
+          "domain": { "type": "string" },
+          "site": { "type": "string" },
+          "ipv4_address": { "type": "string" },
+          "is_global_catalog": { "type": "boolean" },
+          "operating_system": { "type": "string" },
+          "fsmo_roles_held": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "sites": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "subnets": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "subnets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "site"],
+        "properties": {
+          "name": { "type": "string" },
+          "site": { "type": "string" }
+        }
+      }
+    },
+    "replication_links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "cost", "replication_interval_minutes", "sites_included"],
+        "properties": {
+          "name": { "type": "string" },
+          "cost": { "type": "integer" },
+          "replication_interval_minutes": { "type": "integer" },
+          "sites_included": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ous": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "distinguished_name": { "type": "string" },
+          "name": { "type": "string" },
+          "linked_gpos": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "privileged_groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "group_name": { "type": "string" },
+          "distinguished_name": { "type": "string" },
+          "members": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}
