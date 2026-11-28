@@ -94,9 +94,29 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.0
+    Version:  1.1
     Requires: Windows PowerShell 5.1 or PowerShell 7+
               Local or delegated Administrator rights on target DCs
+
+    Version 1.1 changes (2026-11-28, found by testing against Server 2025 DCs):
+    - Bug fix: the KDC counters were read from "\Security System-Wide
+      Summary\KDC AS/TGS Requests/sec", which does not exist. The set is
+      "\Security System-Wide Statistics" and the counters are
+      "KDC AS Requests" / "KDC TGS Requests". Because all counters were read
+      in one Get-Counter call, that one bad path zeroed EVERY metric
+      (CPU, memory, disk, LDAP) and the DC was still rated Healthy.
+    - Missing counters no longer break the whole sample: unavailable paths
+      are skipped, listed in the new PerfMetrics.MissingCounters field, and
+      reported as a WARNING finding.
+    - If no counters can be read, Evaluation.Status is now "Unknown" with a
+      finding saying load was not evaluated, instead of "Healthy".
+    - Bug fix: a single Get-ADReplicationFailure result made
+      ReplicationFailures an empty ADPropertyValueCollection (.Count on an
+      AD object), so replication failures never raised the status to
+      Critical and PartnerCount printed a type name. Results are now
+      wrapped in @() before counting.
+    - A replication "Warning" (consecutive partner failures, or the check
+      itself failing) now raises the evaluation to Warning.
 #>
 
 [CmdletBinding(DefaultParameterSetName = 'Default')]
@@ -141,6 +161,11 @@ param (
     [Parameter()]
     [string]$ExportCsv
 )
+
+# Windows PowerShell 5.1 needs -NoTypeInformation to keep '#TYPE' lines out of CSV
+# files. PowerShell 7 never writes them, and 7.7+ warns that the switch is
+# obsolete, so it is only passed on 5.1 (splatted into each Export-Csv call).
+$csvTypeInfo = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
 
 # -----------------------------------------------------------------------------
 # Internal Threshold Configuration
@@ -223,6 +248,7 @@ function Get-DCPerformanceMetrics {
         NetlogonAverageHoldTimeMs = 0.0
         CountersAvailable         = $true
         CounterErrorMessage       = $null
+        MissingCounters           = @()
     }
 
     # Define core counter paths
@@ -239,8 +265,10 @@ function Get-DCPerformanceMetrics {
         "\NTDS\LDAP Writes/sec",
         "\NTDS\LDAP Bind Time",
         "\NTDS\DS Threads in Use",
-        "\Security System-Wide Summary\KDC AS Requests/sec",
-        "\Security System-Wide Summary\KDC TGS Requests/sec"
+        # Counter set is "Security System-Wide Statistics"; the counters carry
+        # no "/sec" suffix but are rate counters (cooked value = requests/sec).
+        "\Security System-Wide Statistics\KDC AS Requests",
+        "\Security System-Wide Statistics\KDC TGS Requests"
     )
 
     # Prefix with target computer if remote
@@ -253,7 +281,32 @@ function Get-DCPerformanceMetrics {
     }
 
     try {
-        $counterData = Get-Counter -Counter $resolvedPaths -SampleInterval $IntervalSec -MaxSamples $Samples -ErrorAction Stop
+        # One missing counter makes a batch Get-Counter call fail as a whole,
+        # which used to zero every metric. On failure, probe each path, keep
+        # the ones that exist, sample those, and record what was skipped.
+        try {
+            $counterData = Get-Counter -Counter $resolvedPaths -SampleInterval $IntervalSec -MaxSamples $Samples -ErrorAction Stop
+        }
+        catch {
+            $batchError = $_.Exception.Message
+            $validPaths = [System.Collections.Generic.List[string]]::new()
+            $missingPaths = [System.Collections.Generic.List[string]]::new()
+            foreach ($path in $resolvedPaths) {
+                try {
+                    $null = Get-Counter -Counter $path -MaxSamples 1 -ErrorAction Stop
+                    $validPaths.Add($path)
+                }
+                catch {
+                    $missingPaths.Add($path)
+                }
+            }
+            $results.MissingCounters = @($missingPaths)
+            if ($validPaths.Count -eq 0) {
+                throw "No performance counters could be read from $TargetDC. $batchError"
+            }
+            $results.CounterErrorMessage = "Skipped $($missingPaths.Count) unavailable counter(s): $($missingPaths -join '; ')"
+            $counterData = Get-Counter -Counter $validPaths.ToArray() -SampleInterval $IntervalSec -MaxSamples $Samples -ErrorAction Stop
+        }
 
         # Helper to extract average cooked value across collected samples
         function Get-AvgCookedValue {
@@ -288,8 +341,8 @@ function Get-DCPerformanceMetrics {
         $results.LdapBindTimeMs         = [math]::Round((Get-AvgCookedValue $counterData "\NTDS\LDAP Bind Time"), 2)
         $results.DsThreadsInUse         = [int](Get-AvgCookedValue $counterData "\NTDS\DS Threads in Use")
 
-        $results.KdcAsRequestsPerSec    = [math]::Round((Get-AvgCookedValue $counterData "\Security System-Wide Summary\KDC AS Requests/sec"), 2)
-        $results.KdcTgsRequestsPerSec   = [math]::Round((Get-AvgCookedValue $counterData "\Security System-Wide Summary\KDC TGS Requests/sec"), 2)
+        $results.KdcAsRequestsPerSec    = [math]::Round((Get-AvgCookedValue $counterData "\Security System-Wide Statistics\KDC AS Requests"), 2)
+        $results.KdcTgsRequestsPerSec   = [math]::Round((Get-AvgCookedValue $counterData "\Security System-Wide Statistics\KDC TGS Requests"), 2)
     }
     catch {
         $results.CountersAvailable   = $false
@@ -525,16 +578,19 @@ function Get-DCReplicationHealth {
     try {
         Import-Module ActiveDirectory -ErrorAction Stop
 
-        $replFailures = Get-ADReplicationFailure -Target $TargetDC -ErrorAction Stop
-        if ($replFailures) {
+        # @() is required: for a single result, .Count on an AD object returns
+        # an empty ADPropertyValueCollection instead of 1, so "-gt 0" was false
+        # and the failure never reached the evaluation.
+        $replFailures = @(Get-ADReplicationFailure -Target $TargetDC -ErrorAction Stop)
+        if ($replFailures.Count -gt 0) {
             $repInfo.ReplicationFailures = $replFailures.Count
             $repInfo.ReplicationStatus   = 'Critical'
         }
 
-        $partners = Get-ADReplicationPartnerMetadata -Target $TargetDC -Scope Server -ErrorAction Stop
-        if ($partners) {
+        $partners = @(Get-ADReplicationPartnerMetadata -Target $TargetDC -Scope Server -ErrorAction Stop)
+        if ($partners.Count -gt 0) {
             $repInfo.PartnerCount = $partners.Count
-            $consecutiveFailures = ($partners | Where-Object { $_.ConsecutiveFailureCount -gt 0 }).Count
+            $consecutiveFailures = @($partners | Where-Object { $_.ConsecutiveFailureCount -gt 0 }).Count
             if ($consecutiveFailures -gt 0 -and $repInfo.ReplicationStatus -eq 'Healthy') {
                 $repInfo.ReplicationStatus = 'Warning'
             }
@@ -654,6 +710,22 @@ function Test-DCLoadHealth {
         $status = 'Critical'
         $findings += "CRITICAL: Active Directory replication failures detected ($($ReplicationHealth.ReplicationFailures) partner failures)."
     }
+    elseif ($ReplicationHealth -and $ReplicationHealth.ReplicationStatus -eq 'Warning') {
+        if ($status -ne 'Critical') { $status = 'Warning' }
+        $detail = if ($ReplicationHealth.CheckErrorMessage) { " Check error: $($ReplicationHealth.CheckErrorMessage)" } else { ' Inbound partners report consecutive failures.' }
+        $findings += "WARNING: Active Directory replication health is degraded.$detail"
+    }
+
+    # 11. Counter coverage. Metrics that could not be read are 0 and would
+    # otherwise pass every threshold, so say so instead of reporting Healthy.
+    if (-not $PerfMetrics.CountersAvailable) {
+        if ($status -eq 'Healthy') { $status = 'Unknown' }
+        $findings += "WARNING: Performance counters could not be read, so CPU, memory, disk, LDAP and KDC load were NOT evaluated. $($PerfMetrics.CounterErrorMessage)"
+    }
+    elseif (@($PerfMetrics.MissingCounters).Count -gt 0) {
+        if ($status -eq 'Healthy') { $status = 'Warning' }
+        $findings += "WARNING: $(@($PerfMetrics.MissingCounters).Count) performance counter(s) were unavailable and not evaluated: $(@($PerfMetrics.MissingCounters) -join '; ')"
+    }
 
     if ($findings.Count -eq 0) {
         $findings += "All tracked metrics operate within healthy nominal thresholds."
@@ -680,6 +752,7 @@ function Show-DCConsoleSummary {
         'Healthy'  { 'Green' }
         'Warning'  { 'Yellow' }
         'Critical' { 'Red' }
+        'Unknown'  { 'Gray' }
         default    { 'White' }
     }
 
@@ -794,6 +867,7 @@ function Export-DCHtmlReport {
         .badge-Healthy { background: #166534; color: #86efac; }
         .badge-Warning { background: #854d0e; color: #fef08a; }
         .badge-Critical { background: #991b1b; color: #fca5a5; }
+        .badge-Unknown { background: #334155; color: #cbd5e1; }
         table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.9rem; }
         th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #334155; }
         th { background: #0f172a; color: #94a3b8; }
@@ -994,7 +1068,7 @@ function Invoke-DCLoadAnalysisRun {
                 FailedLogonCount       = if ($r.EventActivity) { $r.EventActivity.FailedLogonCount } else { 0 }
             }
         }
-        $flatList | Export-Csv -Path $CsvPath -NoTypeInformation -Encoding utf8
+        $flatList | Export-Csv -Path $CsvPath @csvTypeInfo -Encoding utf8
         Write-Host "[+] CSV export saved to $CsvPath" -ForegroundColor Green
     }
 

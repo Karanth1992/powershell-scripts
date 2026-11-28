@@ -27,15 +27,29 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.0
-    Requires: ActiveDirectory module, WMI access to all DCs,
-              run as Domain Admin or equivalent
+    Version:  1.1
+    Requires: ActiveDirectory module, WMI/DCOM access to all DCs
+              (RPC TCP 135 + dynamic RPC), run as Domain Admin or
+              equivalent. WinRM is not used.
+              Runs on Windows PowerShell 5.1 or PowerShell 7.x.
+
+    Version 1.1 changes (2026-11-28, PowerShell 7 compatibility):
+    - Replaced Get-WmiObject (removed in PowerShell 6+) with
+      Get-CimInstance over an explicit DCOM CIM session, so no WinRM
+      dependency was introduced. The session is closed per DC.
+    - TimeGenerated is now compared directly; CIM returns it as
+      [datetime], so ManagementDateTimeConverter is no longer used.
 #>
 
 Param (
     [Parameter(Mandatory=$false, Position=0)]
     [Int]$Hours = 24
 )
+
+# Windows PowerShell 5.1 needs -NoTypeInformation to keep '#TYPE' lines out of CSV
+# files. PowerShell 7 never writes them, and 7.7+ warns that the switch is
+# obsolete, so it is only passed on 5.1 (splatted into each Export-Csv call).
+$csvTypeInfo = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
 
 Import-Module ActiveDirectory
 
@@ -89,18 +103,28 @@ foreach ($DC in $DomainControllers) {
 
     Write-Host "Connectivity OK for $ComputerName. Querying event logs via WMI..."
 
+    # CIM over an explicit DCOM session: works in Windows PowerShell 5.1 and
+    # PowerShell 7 (Get-WmiObject does not exist in 7) and does not use WinRM.
+    $cimSession = $null
     try {
-        $wmiQuery = "SELECT * FROM Win32_NTLogEvent WHERE Logfile='Directory Service' AND EventCode=2889"
-        $Events   = Get-WmiObject -ComputerName $ComputerName -Query $wmiQuery -ErrorAction Stop
+        $cimSessionOption = New-CimSessionOption -Protocol Dcom
+        $cimSession = New-CimSession -ComputerName $ComputerName -SessionOption $cimSessionOption -ErrorAction Stop
 
-        $FilteredEvents = $Events | Where-Object {
-            $dt = [System.Management.ManagementDateTimeConverter]::ToDateTime($_.TimeGenerated)
-            $dt -ge $since
-        }
+        $wmiQuery = "SELECT * FROM Win32_NTLogEvent WHERE Logfile='Directory Service' AND EventCode=2889"
+        $Events   = Get-CimInstance -CimSession $cimSession -Query $wmiQuery -ErrorAction Stop
+
+        # CIM returns TimeGenerated as [datetime] already, so the old
+        # ManagementDateTimeConverter conversion is no longer needed.
+        $FilteredEvents = $Events | Where-Object { $_.TimeGenerated -ge $since }
     }
     catch {
-        Write-Warning "WMI query failed for $ComputerName : $_"
+        Write-Warning "WMI/DCOM query failed for $ComputerName : $_"
         continue
+    }
+    finally {
+        if ($cimSession) {
+            Remove-CimSession -CimSession $cimSession
+        }
     }
 
     foreach ($LdapEvent in $FilteredEvents) {
@@ -148,7 +172,7 @@ foreach ($DC in $DomainControllers) {
 $outputFile = Join-Path $outputDir "InsecureLDAPBinds_$dateString.csv"
 
 if ($AllInsecureLDAPBinds.Count -gt 0) {
-    $AllInsecureLDAPBinds | Export-Csv -NoTypeInformation -Path $outputFile
+    $AllInsecureLDAPBinds | Export-Csv @csvTypeInfo -Path $outputFile
     Write-Host "$($AllInsecureLDAPBinds.Count) record(s) saved to $outputFile"
 }
 else {

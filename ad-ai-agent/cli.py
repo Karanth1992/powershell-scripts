@@ -4,6 +4,7 @@ Active Directory AI Agent Command-Line Interface (CLI).
 import sys
 import os
 import argparse
+import shutil
 import subprocess
 import json
 from engine.ad_agent import ADAgent
@@ -20,7 +21,12 @@ def run_powershell_collector(script_name: str, output_file: str):
         print(f"[!] Error: Collector script not found at {script_path}")
         sys.exit(1)
     
-    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, "-OutputPath", output_file]
+    # Use Windows PowerShell 5.1 while it is present (the GroupPolicy parts of
+    # discovery are not yet verified on PowerShell 7). Fall back to pwsh when
+    # 5.1 is missing: it is deprecated and becomes an optional feature in
+    # future Windows releases.
+    ps_host = shutil.which("powershell.exe") or shutil.which("pwsh") or "powershell.exe"
+    cmd = [ps_host, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, "-OutputPath", output_file]
     print(f"[*] Running PowerShell collector: {script_name}...")
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, check=True)

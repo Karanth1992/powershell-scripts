@@ -38,6 +38,21 @@
 .NOTES
     Run this from a machine with RSAT installed and Domain Admin (or delegated read) rights.
     The account running this script needs remote event log access on the target DC.
+    Runs on Windows PowerShell 5.1 or PowerShell 7.x on Windows. WinRM is not used.
+
+    Change log:
+    2026-11-28 - PowerShell 7 compatibility
+      - The DNS service check used Get-Service -ComputerName, which was removed
+        in PowerShell 6+. It now queries Win32_Service through a DCOM CIM
+        session (RPC TCP 135 + dynamic RPC). It honours -Credential.
+      - Get-DnsServerZone now reuses that DCOM session (-CimSession). Before,
+        it used -ComputerName, which defaults to WSMan/WinRM.
+      - If the DNS role is not installed, the check now reports
+        "NotInstalled" / OK instead of FAIL ("Cannot find any service").
+      - Bug fix (found by a live test run): a completed run exited with
+        code 1 because "query session" leaves $LASTEXITCODE = 1 and the
+        script had no explicit exit. It now ends with exit 0; the
+        unreachable-DC check still exits 1.
 #>
 
 [CmdletBinding()]
@@ -294,16 +309,30 @@ if ($tgtEvents) {
 
 Write-Section "5. DNS Role & Zone Hosting"
 
+# Get-Service -ComputerName does not exist in PowerShell 7, and both
+# Get-CimInstance -ComputerName and Get-DnsServerZone -ComputerName default
+# to WSMan/WinRM. One explicit DCOM CIM session serves both queries and works
+# on Windows PowerShell 5.1 and PowerShell 7.
+$dnsCimSession = $null
 try {
-    $dnsService = Get-Service -ComputerName $DCName -Name DNS -ErrorAction Stop
-    $dnsStatus  = if ($dnsService.Status -eq "Running") { "WARN" } else { "OK" }
-    Write-Check "DNS Server Service" $dnsStatus $dnsService.Status
+    $cimSessionArgs = @{
+        ComputerName  = $DCName
+        SessionOption = New-CimSessionOption -Protocol Dcom
+        ErrorAction   = 'Stop'
+    }
+    if ($Credential) { $cimSessionArgs.Credential = $Credential }
+    $dnsCimSession = New-CimSession @cimSessionArgs
 
-    if ($dnsService.Status -eq "Running") {
+    $dnsService = Get-CimInstance -CimSession $dnsCimSession -ClassName Win32_Service -Filter "Name='DNS'" -ErrorAction Stop
+    $dnsState   = if ($dnsService) { [string]$dnsService.State } else { "NotInstalled" }
+    $dnsStatus  = if ($dnsState -eq "Running") { "WARN" } else { "OK" }
+    Write-Check "DNS Server Service" $dnsStatus $dnsState
+
+    if ($dnsState -eq "Running") {
         Write-Host "  *** This DC is running DNS. Verify zone replication and remove from client DNS settings before decommission. ***" -ForegroundColor Yellow
 
         # Get zones hosted on this DC
-        $zones = Get-DnsServerZone -ComputerName $DCName -ErrorAction Stop |
+        $zones = Get-DnsServerZone -CimSession $dnsCimSession -ErrorAction Stop |
             Select-Object ZoneName, ZoneType, IsDsIntegrated, IsAutoCreated, ReplicationScope
         $zones | ForEach-Object {
             Write-Check "Zone: $($_.ZoneName)" "INFO" "Type=$($_.ZoneType) DSIntegrated=$($_.IsDsIntegrated)"
@@ -313,6 +342,9 @@ try {
 }
 catch {
     Write-Check "DNS Query" "FAIL" $_.Exception.Message
+}
+finally {
+    if ($dnsCimSession) { Remove-CimSession -CimSession $dnsCimSession }
 }
 
 #endregion
@@ -635,6 +667,11 @@ Write-Host "`n  [DONE] Report written to: $ReportFile" -ForegroundColor Green
 Write-Host "  Total runtime: $([math]::Round(((Get-Date) - $StartTime).TotalSeconds, 1))s`n" -ForegroundColor Green
 
 # Return structured results object for pipeline use
-return [pscustomobject]$Results
+[pscustomobject]$Results
+
+# Explicit exit code: otherwise the last native command's $LASTEXITCODE
+# ("query session" returns 1 on success) became the script's exit code, so a
+# scheduler saw a successful run as failed. Hard failures exit 1 earlier.
+exit 0
 
 #endregion

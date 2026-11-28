@@ -25,6 +25,14 @@
 .NOTES
     Read-Only: Yes. Does not modify Active Directory objects or schema.
     Modules required: ActiveDirectory, GroupPolicy
+
+    PowerShell 7 note (2026-11-28, documentation only, no code change):
+    GroupPolicy has no native PowerShell 7 build and loads through the
+    Windows PowerShell compatibility layer, which returns deserialized
+    objects. Until the GPO fields of ad_knowledge_base.json have been
+    compared between a 5.1 run and a PowerShell 7 run, run discovery with
+    Windows PowerShell 5.1. cli.py already prefers powershell.exe and only
+    falls back to pwsh when 5.1 is not installed.
 #>
 
 #requires -Version 5.1

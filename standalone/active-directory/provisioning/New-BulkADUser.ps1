@@ -47,9 +47,22 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.0
+    Version:  1.1
     Requires: ActiveDirectory module, permission to create user
               objects under the OU paths supplied in the CSV
+
+    Version 1.1 changes (2026-11-28, found by a -WhatIf test run):
+    - Bug fix: under Set-StrictMode, reading a column the CSV does not
+      have ($row.Password, $row.EmailAddress, $row.Title) throws, so the
+      documented optional columns were effectively required. With no
+      Password column the generated password was lost and an empty
+      password reached ConvertTo-SecureString. Columns are now read with
+      Get-CsvField, which treats an absent column as blank.
+    - An account is never created without a password: if none can be
+      generated or read, the row is reported as Failed.
+    - The duplicate-account lookup now escapes quotes in SamAccountName
+      and reports a lookup failure instead of silently treating it as
+      "no existing account".
     Read-only/Mutating: Mutating - creates AD user accounts. Supports
               -WhatIf and -Confirm via SupportsShouldProcess.
 #>
@@ -95,6 +108,27 @@ function ConvertTo-SecurePasswordString {
     ConvertTo-SecureString -String $PlainText -AsPlainText -Force
 }
 
+function Get-CsvField {
+    # Returns a trimmed column value, or $null when the column is absent or
+    # blank. Under Set-StrictMode, reading $row.Title directly throws when the
+    # CSV has no Title column, which made every "optional" column required.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$Row,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    $property = $Row.PSObject.Properties[$Name]
+    if ($null -eq $property -or [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+        return $null
+    }
+    return ([string]$property.Value).Trim()
+}
+
 if (-not (Test-Path -LiteralPath $CsvPath)) {
     throw "CSV file not found: $CsvPath"
 }
@@ -104,26 +138,41 @@ $rows = Import-Csv -LiteralPath $CsvPath
 Write-Verbose "Loaded $($rows.Count) row(s) from CSV"
 $results = [System.Collections.Generic.List[pscustomobject]]::new()
 
-foreach ($row in $rows) {
-    Write-Verbose "Processing row for SamAccountName '$($row.SamAccountName)'"
+foreach ($row in @($rows)) {
+    $firstName    = Get-CsvField -Row $row -Name 'FirstName'
+    $lastName     = Get-CsvField -Row $row -Name 'LastName'
+    $samAccount   = Get-CsvField -Row $row -Name 'SamAccountName'
+    $ouPath       = Get-CsvField -Row $row -Name 'OUPath'
+    $csvPassword  = Get-CsvField -Row $row -Name 'Password'
+    $emailAddress = Get-CsvField -Row $row -Name 'EmailAddress'
+    $department   = Get-CsvField -Row $row -Name 'Department'
+    $title        = Get-CsvField -Row $row -Name 'Title'
+
+    Write-Verbose "Processing row for SamAccountName '$samAccount'"
 
     $result = [pscustomobject]@{
-        SamAccountName = $row.SamAccountName
+        SamAccountName = $samAccount
         Status         = 'Unknown'
         Detail         = ''
     }
 
-    if ([string]::IsNullOrWhiteSpace($row.FirstName) -or
-        [string]::IsNullOrWhiteSpace($row.LastName) -or
-        [string]::IsNullOrWhiteSpace($row.SamAccountName) -or
-        [string]::IsNullOrWhiteSpace($row.OUPath)) {
+    if (-not $firstName -or -not $lastName -or -not $samAccount -or -not $ouPath) {
         $result.Status = 'Skipped'
         $result.Detail = 'Missing a required field (FirstName, LastName, SamAccountName, or OUPath)'
         $results.Add($result)
         continue
     }
 
-    $existing = Get-ADUser -Filter "SamAccountName -eq '$($row.SamAccountName)'" -ErrorAction SilentlyContinue
+    $escapedSam = $samAccount.Replace("'", "''")
+    try {
+        $existing = Get-ADUser -Filter "SamAccountName -eq '$escapedSam'" -ErrorAction Stop
+    }
+    catch {
+        $result.Status = 'Failed'
+        $result.Detail = "Could not check for an existing account: $($_.Exception.Message)"
+        $results.Add($result)
+        continue
+    }
     if ($existing) {
         $result.Status = 'Skipped'
         $result.Detail = 'An account with this SamAccountName already exists'
@@ -131,33 +180,40 @@ foreach ($row in $rows) {
         continue
     }
 
-    $plainPassword = if ([string]::IsNullOrWhiteSpace($row.Password)) { New-RandomPassword } else { $row.Password }
+    $plainPassword = if ($csvPassword) { $csvPassword } else { New-RandomPassword }
+    if ([string]::IsNullOrEmpty($plainPassword)) {
+        # Never create an enabled account without a password.
+        $result.Status = 'Failed'
+        $result.Detail = 'No password could be generated or read from the CSV; account not created'
+        $results.Add($result)
+        continue
+    }
     $securePassword = ConvertTo-SecurePasswordString -PlainText $plainPassword
-    $displayName = "$($row.FirstName) $($row.LastName)"
-    $upn = if ($row.EmailAddress) { $row.EmailAddress } else { "$($row.SamAccountName)@$UpnSuffix" }
+    $displayName = "$firstName $lastName"
+    $upn = if ($emailAddress) { $emailAddress } else { "$samAccount@$UpnSuffix" }
 
     $newUserParams = @{
         Name                  = $displayName
-        SamAccountName        = $row.SamAccountName
+        SamAccountName        = $samAccount
         UserPrincipalName     = $upn
-        GivenName             = $row.FirstName
-        Surname               = $row.LastName
+        GivenName             = $firstName
+        Surname               = $lastName
         DisplayName           = $displayName
-        Path                  = $row.OUPath
+        Path                  = $ouPath
         AccountPassword       = $securePassword
         Enabled               = $true
         ChangePasswordAtLogon = $true
         PasswordNeverExpires  = $false
     }
-    if ($row.Department) { $newUserParams['Department'] = $row.Department }
-    if ($row.Title) { $newUserParams['Title'] = $row.Title }
-    if ($row.EmailAddress) { $newUserParams['EmailAddress'] = $row.EmailAddress }
+    if ($department) { $newUserParams['Department'] = $department }
+    if ($title) { $newUserParams['Title'] = $title }
+    if ($emailAddress) { $newUserParams['EmailAddress'] = $emailAddress }
 
-    if ($PSCmdlet.ShouldProcess($row.SamAccountName, 'Create AD user')) {
+    if ($PSCmdlet.ShouldProcess($samAccount, 'Create AD user')) {
         try {
             New-ADUser @newUserParams -ErrorAction Stop
             $result.Status = 'Created'
-            $result.Detail = if ([string]::IsNullOrWhiteSpace($row.Password)) { "Generated password: $plainPassword" } else { 'Password supplied via CSV' }
+            $result.Detail = if ($csvPassword) { 'Password supplied via CSV' } else { "Generated password: $plainPassword" }
         }
         catch {
             $result.Status = 'Failed'
