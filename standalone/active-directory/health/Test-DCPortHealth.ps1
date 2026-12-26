@@ -32,9 +32,20 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.0
+    Version:  1.1
     Requires: ActiveDirectory module, network access to DCs,
               run as Domain Admin or equivalent
+
+    Version 1.1 changes (2026-11-28, found by a live test run):
+    - Bug fix: if DC discovery failed, the script printed "All ports open
+      on all domain controllers" although nothing was tested. It now
+      stops with an error and exit code 1.
+    - Bug fix: the export folder was not created, and "Full results
+      exported" was printed even when Export-Csv failed. The folder is now
+      created and the message only appears on success.
+
+    Known limitation: 137 (NetBIOS-NS) and 138 (NetBIOS-DGM) are UDP
+    ports. This script tests TCP only, so they always show Closed.
 
     Port reference:
     88    — Kerberos
@@ -56,6 +67,11 @@ param (
     [int]$TimeoutSeconds = 3,
     [string]$ExportPath  = ""
 )
+
+# Windows PowerShell 5.1 needs -NoTypeInformation to keep '#TYPE' lines out of CSV
+# files. PowerShell 7 never writes them, and 7.7+ warns that the switch is
+# obsolete, so it is only passed on 5.1 (splatted into each Export-Csv call).
+$csvTypeInfo = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
 
 Import-Module ActiveDirectory
 
@@ -102,7 +118,17 @@ function Test-PortWithTimeout {
 
 # ============ MAIN ============
 
-$domainControllers = Get-ADDomainController -Filter *
+try {
+    $domainControllers = @(Get-ADDomainController -Filter * -ErrorAction Stop)
+}
+catch {
+    Write-Error "Could not discover domain controllers, so no ports were tested: $($_.Exception.Message)"
+    exit 1
+}
+if ($domainControllers.Count -eq 0) {
+    Write-Error "No domain controllers were returned, so no ports were tested."
+    exit 1
+}
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
 
 foreach ($dc in $domainControllers) {
@@ -129,7 +155,7 @@ foreach ($dc in $domainControllers) {
 
 # ============ SUMMARY ============
 
-$closed = $results | Where-Object { $_.Status -eq 'Closed' }
+$closed = @($results | Where-Object { $_.Status -eq 'Closed' })
 
 Write-Host "`n===== CLOSED PORTS SUMMARY =====" -ForegroundColor Yellow
 
@@ -144,7 +170,16 @@ else {
 # ============ EXPORT ============
 
 if ($ExportPath -ne "") {
-    $results | Sort-Object DomainController, Port |
-        Export-Csv -Path $ExportPath -NoTypeInformation
-    Write-Host "Full results exported to $ExportPath" -ForegroundColor Green
+    try {
+        $exportFolder = Split-Path -Path $ExportPath -Parent
+        if ($exportFolder -and -not (Test-Path -LiteralPath $exportFolder)) {
+            New-Item -ItemType Directory -Path $exportFolder -Force -ErrorAction Stop | Out-Null
+        }
+        $results | Sort-Object DomainController, Port |
+            Export-Csv -Path $ExportPath @csvTypeInfo -ErrorAction Stop
+        Write-Host "Full results exported to $ExportPath" -ForegroundColor Green
+    }
+    catch {
+        Write-Error "Failed to export results to '$ExportPath': $($_.Exception.Message)"
+    }
 }

@@ -64,9 +64,18 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.0
+    Version:  1.1
     Requires: ActiveDirectory module, permission to disable computer
               objects in scope
+
+    Version 1.1 changes (2026-11-28, found by a live read-only test):
+    - Bug fix: with no stale computers, "$candidates.Count" threw a
+      StrictMode PropertyNotFound error. Search results are now wrapped
+      in @().
+    - With no candidates, a header-only CSV is written and the summary
+      says nothing was found.
+    - Under -WhatIf the CSV export is only previewed; the script no longer
+      claims "Report written" when no file exists.
     Read-only/Mutating: Read-only by default; mutating (disables
               accounts) only when -Disable is supplied. Supports
               -WhatIf and -Confirm via SupportsShouldProcess.
@@ -89,6 +98,11 @@ param(
     [switch]$Disable
 )
 
+# Windows PowerShell 5.1 needs -NoTypeInformation to keep '#TYPE' lines out of CSV
+# files. PowerShell 7 never writes them, and 7.7+ warns that the switch is
+# obsolete, so it is only passed on 5.1 (splatted into each Export-Csv call).
+$csvTypeInfo = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
+
 Set-StrictMode -Version Latest
 Import-Module ActiveDirectory -ErrorAction Stop
 
@@ -107,7 +121,8 @@ $searchParams = @{
 if ($SearchBase) { $searchParams['SearchBase'] = $SearchBase }
 
 Write-Verbose "Searching for computer accounts inactive $InactiveDays+ days$(if ($SearchBase) { " under $SearchBase" })"
-$candidates = Search-ADAccount @searchParams
+# @() so .Count works under StrictMode when nothing (or one account) is found.
+$candidates = @(Search-ADAccount @searchParams)
 Write-Verbose "Found $($candidates.Count) candidate(s)"
 $results = [System.Collections.Generic.List[pscustomobject]]::new()
 
@@ -187,10 +202,32 @@ foreach ($candidate in $candidates) {
 $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $csvPath = Join-Path -Path $ReportPath -ChildPath "StaleComputerAccounts_$timestamp.csv"
 Write-Verbose "Writing report to $csvPath"
-$results | Export-Csv -LiteralPath $csvPath -NoTypeInformation
+$writeStartedAt = Get-Date
+if ($results.Count -eq 0) {
+    # Export-Csv of an empty list writes nothing; keep a header-only file so
+    # every run leaves a report.
+    'Name,DistinguishedName,LastLogonDate,PasswordLastSet,OperatingSystem,Status,Detail' |
+        Set-Content -LiteralPath $csvPath -Encoding UTF8
+}
+else {
+    $results | Export-Csv -LiteralPath $csvPath @csvTypeInfo
+}
 
 $results | Format-Table -AutoSize
 $summary = $results | Group-Object Status | Select-Object Name, Count
 Write-Output "`nSummary:"
-$summary | Format-Table -AutoSize
-Write-Output "Report written to: $csvPath"
+if ($results.Count -eq 0) {
+    Write-Output "No computer accounts inactive for $InactiveDays+ days were found."
+}
+else {
+    $summary | Format-Table -AutoSize
+}
+# Under -WhatIf (or a declined -Confirm) the export is only previewed, so
+# check that the file was actually written by this run before claiming it.
+$reportFile = Get-Item -LiteralPath $csvPath -ErrorAction SilentlyContinue
+if ($reportFile -and $reportFile.LastWriteTime -ge $writeStartedAt.AddSeconds(-1)) {
+    Write-Output "Report written to: $csvPath"
+}
+else {
+    Write-Output "Report not written (WhatIf): $csvPath"
+}

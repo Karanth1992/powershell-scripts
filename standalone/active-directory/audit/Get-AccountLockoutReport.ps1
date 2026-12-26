@@ -39,17 +39,47 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.0
+    Version:  1.2
     Requires: ActiveDirectory module, read access to Security
               event log on PDC Emulator, run as Domain Admin
-              or equivalent
+              or equivalent.
+              Runs on Windows PowerShell 5.1 or PowerShell 7.x.
+
+    Version 1.1 changes (2026-11-28):
+    - Bug fix: -LookbackMilliseconds was typed [int], but its default
+      of 4233600000 (7 weeks) is larger than Int32.MaxValue, so the
+      script failed at startup with "Cannot convert value 4233600000
+      to type System.Int32" whenever it ran without that parameter.
+      It is now [long].
+    - PowerShell 7 note (see below).
+
+    Version 1.2 changes (2026-11-28, found by a live test run):
+    - Bug fix: TempPath and SharedPath were never created. If TempPath did
+      not exist, every write and copy failed, yet the script still printed
+      "Reports written to <SharedPath>". Both folders are now created up
+      front (the run stops with exit code 1 if that fails).
+    - Only files that were actually produced are copied; the final message
+      lists them, or says nothing was produced. Copy failures are errors.
+    - TempPath and SharedPath may now be the same folder (previously the
+      "remove old shared copies" step deleted the reports just written).
+
+    PowerShell 7 note: Send-MailMessage still works in PowerShell 7
+      but is marked obsolete by Microsoft. The text report written with
+      Out-File is UTF-16 on 5.1 and UTF-8 (no BOM) on PowerShell 7.
 #>
 
 param (
     [string]$TempPath            = "C:\temp",
     [string]$SharedPath          = "\\server\AccountLockout",
-    [int]$LookbackMilliseconds   = 4233600000
+    # [long], not [int]: the 7-week default (4233600000) exceeds Int32.MaxValue.
+    [ValidateRange(1, [long]::MaxValue)]
+    [long]$LookbackMilliseconds  = 4233600000
 )
+
+# Windows PowerShell 5.1 needs -NoTypeInformation to keep '#TYPE' lines out of CSV
+# files. PowerShell 7 never writes them, and 7.7+ warns that the switch is
+# obsolete, so it is only passed on 5.1 (splatted into each Export-Csv call).
+$csvTypeInfo = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
 
 # ============ FUNCTIONS ============
 
@@ -107,6 +137,21 @@ $shareLocklist   = "$SharedPath\List_of_locked_users.txt"
 $shareLockCsv    = "$SharedPath\Computers_Causing_locked_users.csv"
 $shareLockHtml   = "$SharedPath\Computers_Causing_Lockouts.html"
 
+# Create both folders up front. Before 1.2 a missing TempPath made every
+# write fail while the script still reported success.
+foreach ($folder in @($TempPath, $SharedPath)) {
+    if (-not (Test-Path -LiteralPath $folder)) {
+        try {
+            New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop | Out-Null
+        }
+        catch {
+            Write-Error "Cannot create output folder '$folder': $($_.Exception.Message)"
+            exit 1
+        }
+    }
+}
+$sameFolder = (Resolve-Path -LiteralPath $TempPath).ProviderPath.TrimEnd('\') -eq (Resolve-Path -LiteralPath $SharedPath).ProviderPath.TrimEnd('\')
+
 Remove-ExistingFile -Files @($fileLockList, $fileLockCsvTemp, $fileLockCsvSort)
 
 # ============ DISCOVER PDC AND LOCKED USERS ============
@@ -136,7 +181,7 @@ foreach ($user in $lockedUsers) {
             Select-Object TimeCreated,
                 @{ Name = 'User Name';    Expression = { $_.Properties[0].Value } },
                 @{ Name = 'Source Host';  Expression = { $_.Properties[1].Value } } |
-            Export-Csv -Path $fileLockCsvTemp -Append -NoTypeInformation -Force
+            Export-Csv -Path $fileLockCsvTemp -Append @csvTypeInfo -Force
     }
     catch {
         Write-ProgressInfo "Error processing $user : $_" -Color Red
@@ -170,7 +215,7 @@ try {
     if (Test-Path $fileLockCsvTemp) {
         Import-Csv -Path $fileLockCsvTemp |
             Sort-Object 'User Name' |
-            Export-Csv -Path $fileLockCsvSort -NoTypeInformation
+            Export-Csv -Path $fileLockCsvSort @csvTypeInfo
 
         Import-Csv -Path $fileLockCsvSort |
             ConvertTo-Html -Head $htmlHead -Body $htmlBody |
@@ -186,13 +231,46 @@ catch {
 
 # ============ COPY TO SHARED PATH ============
 
-Remove-ExistingFile -Files @($shareLocklist, $shareLockCsv, $shareLockHtml)
+# Copy only files that were actually produced, and report what happened.
+# When TempPath and SharedPath are the same folder there is nothing to copy
+# (and removing the "shared" copies would delete the reports just written).
+$copyPairs = @(
+    @{ Source = $fileLockList;    Destination = $shareLocklist },
+    @{ Source = $fileLockCsvTemp; Destination = $shareLockCsv  },
+    @{ Source = $fileLockHtml;    Destination = $shareLockHtml }
+)
+$delivered = [System.Collections.Generic.List[string]]::new()
+$copyFailures = 0
 
-Copy-Item $fileLockCsvTemp $shareLockCsv  -Force
-Copy-Item $fileLockHtml    $shareLockHtml -Force
-Copy-Item $fileLockList    $shareLocklist -Force
+if (-not $sameFolder) {
+    Remove-ExistingFile -Files @($shareLocklist, $shareLockCsv, $shareLockHtml)
+}
 
-Write-ProgressInfo "Reports written to $SharedPath" -Color Green
+foreach ($pair in $copyPairs) {
+    if (-not (Test-Path -LiteralPath $pair.Source)) { continue }
+    if ($sameFolder) {
+        $delivered.Add($pair.Source)
+        continue
+    }
+    try {
+        Copy-Item -LiteralPath $pair.Source -Destination $pair.Destination -Force -ErrorAction Stop
+        $delivered.Add($pair.Destination)
+    }
+    catch {
+        $copyFailures++
+        Write-ProgressInfo "Failed to copy $($pair.Source) to $($pair.Destination): $_" -Color Red
+    }
+}
+
+if ($delivered.Count -gt 0) {
+    Write-ProgressInfo "Reports written to ${SharedPath}: $((($delivered | ForEach-Object { Split-Path $_ -Leaf }) -join ', '))" -Color Green
+}
+else {
+    Write-ProgressInfo "No report files were produced, so nothing was written to $SharedPath." -Color Yellow
+}
+if ($copyFailures -gt 0) {
+    Write-Error "$copyFailures report file(s) could not be copied to $SharedPath."
+}
 
 <# ============ EMAIL SUMMARY (uncomment to enable) ============
 

@@ -15,10 +15,12 @@
     - Memory usage (%)
     - Uptime (days)
 
-    Uses WMI for hardware metrics so it works even when
-    WinRM is blocked. Outputs a colour-coded HTML report
-    to a central network share and optionally sends it
-    by email.
+    Hardware metrics are collected from each PDC Emulator over
+    WMI/DCOM (Get-CimInstance on a DCOM CIM session). The
+    per-domain collection itself runs through Invoke-Command,
+    so this script DOES require WinRM (TCP 5985) to each PDC
+    Emulator. Outputs a colour-coded HTML report to a central
+    network share and optionally sends it by email.
 
 .EXAMPLE
     .\Get-ADForestHealth.ps1
@@ -28,11 +30,29 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  8.0
+    Version:  8.1
     Created:  26-02-2026
     Requires: ActiveDirectory module, WinRM access to PDC Emulators,
-              WMI access to all domain controllers,
-              run as Domain Admin or equivalent
+              WMI/DCOM access (RPC TCP 135 + dynamic RPC) from each
+              PDC Emulator to all domain controllers,
+              run as Domain Admin or equivalent.
+              Runs on Windows PowerShell 5.1 or PowerShell 7.x.
+
+    Version 8.1 changes (2026-11-28, PowerShell 7 compatibility):
+    - Replaced Get-WmiObject (removed in PowerShell 6+) with a
+      Get-DCCimInstance helper that uses Get-CimInstance over an
+      explicit DCOM CIM session, so the remote block works whether
+      the PDC endpoint is Windows PowerShell 5.1 or PowerShell 7.
+    - Uptime now reads LastBootUpTime directly; CIM already returns
+      it as [datetime], so ConvertToDateTime() is no longer used.
+    - Bug fix: the "Replication" column only ran dcdiag
+      /test:ObjectsReplicated, which kept reporting Passed while inbound
+      replication had been failing for days. The column now also runs
+      /test:Replications and shows Failed if either test fails.
+    - Corrected the description: the script uses Invoke-Command and
+      therefore needs WinRM to each PDC Emulator. Removing that
+      dependency would mean redesigning collection to run from the
+      local machine; that has not been done.
 
     To enable email reporting, uncomment the Send-MailMessage
     block at the bottom and update $smtpsettings.
@@ -85,12 +105,34 @@ $domainHealthScriptBlock = {
         Get-ADDomainController -Filter * -Server $ComputerName | Sort-Object HostName
     }
 
+    # CIM over an explicit DCOM session. Get-WmiObject does not exist in
+    # PowerShell 7, and Get-CimInstance -ComputerName alone would use WSMan.
+    function Get-DCCimInstance {
+        param(
+            [string]$ComputerName,
+            [string]$ClassName,
+            [string]$Filter
+        )
+        $cimSession = $null
+        try {
+            $cimSessionOption = New-CimSessionOption -Protocol Dcom
+            $cimSession = New-CimSession -ComputerName $ComputerName -SessionOption $cimSessionOption -ErrorAction Stop
+            $cimParams = @{ CimSession = $cimSession; ClassName = $ClassName; ErrorAction = 'Stop' }
+            if ($Filter) { $cimParams['Filter'] = $Filter }
+            Get-CimInstance @cimParams
+        }
+        finally {
+            if ($cimSession) { Remove-CimSession -CimSession $cimSession }
+        }
+    }
+
     function Get-DCUptimeDays {
         param($ComputerName)
         if (-not (Test-Connection $ComputerName -Count 1 -Quiet)) { return 'Fail' }
         try {
-            $os       = Get-WmiObject Win32_OperatingSystem -ComputerName $ComputerName -ErrorAction Stop
-            $lastBoot = $os.ConvertToDateTime($os.LastBootUpTime)
+            $os       = Get-DCCimInstance -ComputerName $ComputerName -ClassName Win32_OperatingSystem
+            # CIM returns LastBootUpTime as [datetime]; no ConvertToDateTime() needed.
+            $lastBoot = $os.LastBootUpTime
             return (New-TimeSpan -Start $lastBoot -End (Get-Date)).Days
         }
         catch { return 'WMI Failure' }
@@ -107,6 +149,7 @@ $domainHealthScriptBlock = {
             KnowsOfRoleHolders = $null
             NetLogons          = $null
             ObjectsReplicated  = $null
+            Replications       = $null
         }
 
         if (-not (Test-Connection $ComputerName -Count 1 -Quiet)) {
@@ -123,7 +166,10 @@ $domainHealthScriptBlock = {
             '/test:KccEvent',
             '/test:KnowsOfRoleHolders',
             '/test:NetLogons',
-            '/test:ObjectsReplicated'
+            '/test:ObjectsReplicated',
+            # Replications checks actual inbound replication status/errors.
+            # ObjectsReplicated alone passes even when replication is down.
+            '/test:Replications'
         )
 
         $dcdiagOutput = (Dcdiag.exe @params) -split '[\r\n]'
@@ -153,9 +199,9 @@ $domainHealthScriptBlock = {
         param($ComputerName)
         if (-not (Test-Connection $ComputerName -Count 1 -Quiet)) { return 'Fail' }
         try {
-            $os     = Get-WmiObject Win32_OperatingSystem -ComputerName $ComputerName -ErrorAction Stop
-            $drive  = Get-WmiObject Win32_LogicalDisk -ComputerName $ComputerName `
-                        -Filter "DeviceID='$($os.SystemDrive)'" -ErrorAction Stop
+            $os     = Get-DCCimInstance -ComputerName $ComputerName -ClassName Win32_OperatingSystem
+            $drive  = Get-DCCimInstance -ComputerName $ComputerName -ClassName Win32_LogicalDisk `
+                        -Filter "DeviceID='$($os.SystemDrive)'"
             return [math]::Round($drive.FreeSpace / 1GB, 2)
         }
         catch { return 'WMI Failure' }
@@ -165,7 +211,7 @@ $domainHealthScriptBlock = {
         param($ComputerName)
         if (-not (Test-Connection $ComputerName -Count 1 -Quiet)) { return 'Fail' }
         try {
-            $avg = Get-WmiObject Win32_Processor -ComputerName $ComputerName -ErrorAction Stop |
+            $avg = Get-DCCimInstance -ComputerName $ComputerName -ClassName Win32_Processor |
                    Measure-Object -Property LoadPercentage -Average |
                    Select-Object -ExpandProperty Average
             return [math]::Round($avg, 2)
@@ -177,7 +223,7 @@ $domainHealthScriptBlock = {
         param($ComputerName)
         if (-not (Test-Connection $ComputerName -Count 1 -Quiet)) { return 'Fail' }
         try {
-            $os    = Get-WmiObject Win32_OperatingSystem -ComputerName $ComputerName -ErrorAction Stop
+            $os    = Get-DCCimInstance -ComputerName $ComputerName -ClassName Win32_OperatingSystem
             $used  = $os.TotalVisibleMemorySize - $os.FreePhysicalMemory
             return [math]::Round(($used / $os.TotalVisibleMemorySize) * 100, 2)
         }
@@ -197,7 +243,11 @@ $domainHealthScriptBlock = {
             'DCDIAG: KccEvent'     = $diag.KccEvent
             'DCDIAG: FSMO'         = $diag.KnowsOfRoleHolders
             'DCDIAG: NetLogons'    = $diag.NetLogons
-            'Replication'          = $diag.ObjectsReplicated
+            # Failed if either dcdiag replication test failed; Passed only
+            # when both passed; otherwise whatever was returned (or empty).
+            'Replication'          = if ($diag.Replications -eq 'Failed' -or $diag.ObjectsReplicated -eq 'Failed') { 'Failed' }
+                                     elseif ($diag.Replications -eq 'Passed' -and $diag.ObjectsReplicated -eq 'Passed') { 'Passed' }
+                                     else { $diag.Replications }
             'OS Free Space (GB)'   = Get-DCOSDriveFreeSpaceGB $dc.HostName
             'CPU Usage (%)'        = Get-DCCPUUsage           $dc.HostName
             'Memory Usage (%)'     = Get-DCMemoryUsage        $dc.HostName
@@ -288,7 +338,7 @@ $explanationTable = @"
     <tr><td>KccEvent</td><td>Checks KCC event log for replication topology errors.</td></tr>
     <tr><td>FSMO</td><td>Confirms the DC knows all FSMO role holders.</td></tr>
     <tr><td>NetLogons</td><td>Validates the secure channel via Netlogon.</td></tr>
-    <tr><td>Replication</td><td>Confirms AD objects replicate correctly.</td></tr>
+    <tr><td>Replication</td><td>dcdiag Replications + ObjectsReplicated. Failed if inbound replication is failing or objects are not replicated.</td></tr>
     <tr><td>OS Free Space (GB)</td><td>Available disk space on the system drive.</td></tr>
     <tr><td>CPU Usage (%)</td><td>Current CPU utilisation. Warn >75%, Fail >90%.</td></tr>
     <tr><td>Memory Usage (%)</td><td>Current RAM utilisation. Warn >75%, Fail >90%.</td></tr>

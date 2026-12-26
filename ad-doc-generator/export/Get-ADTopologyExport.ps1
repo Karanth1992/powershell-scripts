@@ -76,10 +76,32 @@
     - ActiveDirectory PowerShell module
     - GroupPolicy PowerShell module
     - Read access to the target domain(s)/forest
+
+    Bug fix 2026-11-28 (found running under PowerShell 7.7): the script did
+    not start on PowerShell 7 because "#requires -Modules ... GroupPolicy"
+    is evaluated without the Windows PowerShell compatibility layer.
+    GroupPolicy is now imported explicitly at the top of the script.
+
+    Bug fix 2026-11-28 (found running under PowerShell 7.7): on PowerShell 7
+    Get-GPInheritance returns deserialized objects whose .GpoLinks entries
+    are plain strings, so every OU failed with "property 'DisplayName'
+    cannot be found" and the GpoLinks section was empty. The call now runs
+    through Invoke-GroupPolicyFlat (inside the Windows PowerShell
+    compatibility session on PowerShell 7 - a local process, not WinRM -
+    and in-process on 5.1) and returns flat values. Verified identical
+    GpoLinks output on 5.1 and 7.7.
+    - The GpoLinks section now reports Warning, not Healthy, when GPO
+      inheritance could not be read for one or more OUs.
+
+    Runs on Windows PowerShell 5.1 or PowerShell 7.x (Windows).
 #>
 
 #requires -Version 5.1
-#requires -Modules ActiveDirectory, GroupPolicy
+# GroupPolicy is deliberately NOT in #requires: PowerShell 7 evaluates
+# #requires without the Windows PowerShell compatibility layer, reports
+# GroupPolicy as missing, and refuses to start the script. It is imported
+# explicitly below instead, which does use the compatibility layer.
+#requires -Modules ActiveDirectory
 
 [CmdletBinding()]
 param(
@@ -99,6 +121,13 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+try {
+    Import-Module GroupPolicy -ErrorAction Stop -WarningAction SilentlyContinue
+}
+catch {
+    throw "The GroupPolicy module (RSAT Group Policy Management) is required: $($_.Exception.Message)"
+}
 
 function New-CollectionResult {
     <#
@@ -273,6 +302,37 @@ function Get-ReplicationTopologySnapshot {
         -Detail ($detailParts -join '; ')
 }
 
+function Invoke-GroupPolicyFlat {
+    <#
+        Runs a script block that calls GroupPolicy cmdlets and returns only
+        flat values. On PowerShell 7, GroupPolicy lives in the Windows
+        PowerShell compatibility session (a local powershell.exe child
+        process, "WinPSCompatSession" - not WinRM) and its objects come back
+        deserialized; nested collections such as Som.GpoLinks arrive as
+        strings. The block is therefore run inside that session, where the
+        real objects exist. On Windows PowerShell 5.1 it runs in-process.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$ScriptBlock,
+
+        [object[]]$ArgumentList = @()
+    )
+
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $compatSession = Get-PSSession -Name 'WinPSCompatSession' -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -eq 'Opened' } |
+            Select-Object -First 1
+        if (-not $compatSession) {
+            throw 'PowerShell 7: the Windows PowerShell compatibility session for GroupPolicy is not available.'
+        }
+        return Invoke-Command -Session $compatSession -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList
+    }
+
+    return & $ScriptBlock @ArgumentList
+}
+
 function Get-GpoLinkSnapshot {
     [CmdletBinding()]
     param(
@@ -284,13 +344,25 @@ function Get-GpoLinkSnapshot {
             Select-Object -ExpandProperty DistinguishedName)
 
         $links = New-Object System.Collections.ArrayList
+        $failedOus = 0
         foreach ($ouDn in $ouDns) {
             try {
-                $inheritance = Get-GPInheritance -Target $ouDn -Domain $DomainNameForGpo -ErrorAction Stop
-                foreach ($gpoLink in $inheritance.GpoLinks) {
+                $ouLinks = @(Invoke-GroupPolicyFlat -ArgumentList $ouDn, $DomainNameForGpo -ScriptBlock {
+                        param($TargetDn, $GpoDomain)
+                        $inheritance = Get-GPInheritance -Target $TargetDn -Domain $GpoDomain -ErrorAction Stop
+                        foreach ($gpoLink in $inheritance.GpoLinks) {
+                            [pscustomobject]@{
+                                GpoName  = [string]$gpoLink.DisplayName
+                                Enabled  = [bool]$gpoLink.Enabled
+                                Enforced = [bool]$gpoLink.Enforced
+                                Order    = [int]$gpoLink.Order
+                            }
+                        }
+                    })
+                foreach ($gpoLink in $ouLinks) {
                     [void]$links.Add([pscustomobject]@{
                         OrganizationalUnit = $ouDn
-                        GpoName            = $gpoLink.DisplayName
+                        GpoName            = $gpoLink.GpoName
                         Enabled            = $gpoLink.Enabled
                         Enforced           = $gpoLink.Enforced
                         Order              = $gpoLink.Order
@@ -298,12 +370,16 @@ function Get-GpoLinkSnapshot {
                 }
             }
             catch {
+                $failedOus++
                 Write-Warning "Failed to read GPO inheritance for '$ouDn': $($_.Exception.Message)"
             }
         }
 
-        New-CollectionResult -Area 'GpoLinks' -Status 'Healthy' -Data $links `
-            -Detail "Collected $($links.Count) GPO link(s) across $($ouDns.Count) OU(s)."
+        # Partial failure must not be reported as Healthy.
+        $sectionStatus = if ($failedOus -gt 0) { 'Warning' } else { 'Healthy' }
+        $failureNote = if ($failedOus -gt 0) { " GPO inheritance could not be read for $failedOus OU(s)." } else { '' }
+        New-CollectionResult -Area 'GpoLinks' -Status $sectionStatus -Data $links `
+            -Detail "Collected $($links.Count) GPO link(s) across $($ouDns.Count) OU(s).$failureNote"
     }
     catch {
         Write-Warning "Failed to enumerate OUs for GPO link collection: $($_.Exception.Message)"

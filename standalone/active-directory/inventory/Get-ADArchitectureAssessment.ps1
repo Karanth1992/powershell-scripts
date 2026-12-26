@@ -13,7 +13,8 @@
     script to each domain controller. They are not a full vulnerability scan
     and they do not test UDP or the full dynamic RPC range.
 
-    Service checks use WMI/DCOM through Get-WmiObject, not WinRM.
+    Service checks use WMI/DCOM through Get-CimInstance on an explicit DCOM
+    CIM session, not WinRM.
 
 .PARAMETER DomainName
     Optional AD DNS domain name. If omitted, the current logon domain is used.
@@ -63,11 +64,35 @@
     .\Get-ADArchitectureAssessment.ps1 -OutputFolder "D:\Reports\ADAssessment" -StaleUserDays 120 -StaleComputerDays 120
 
 .NOTES
+    Version: 1.6
+
     Requires:
-    - Windows PowerShell 5.1
+    - Windows PowerShell 5.1, or PowerShell 7.x on Windows (see below)
     - ActiveDirectory PowerShell module
     - GroupPolicy PowerShell module for GPO summary/deep WSUS GPO scan
     - WMI/DCOM and administrator rights on DCs for remote service checks
+
+    Version 1.6 changes (2026-11-28, PowerShell 7 compatibility):
+    - DC service checks now use Get-CimInstance over a DCOM CIM session
+      instead of Get-WmiObject, which was removed in PowerShell 6+. The
+      firewall requirement is unchanged (RPC TCP 135 + dynamic RPC).
+    - CSV export writes UTF-8 with BOM on both 5.1 and 7 so Excel keeps
+      opening non-ASCII names correctly.
+    - Bug fix (found by running under PowerShell 7.7): an empty section
+      reached Export-Csv as a $null row. 5.1 skipped it; PowerShell 7 throws,
+      and the script-level trap aborted the whole assessment. Null rows are
+      now filtered out before export.
+
+    PowerShell 7 notes:
+    - The ActiveDirectory module runs natively in PowerShell 7 on Windows
+      Server 2019+ / Windows 10 1809+ RSAT.
+    - The GroupPolicy module has no native PowerShell 7 build. PowerShell 7
+      loads it through the Windows PowerShell compatibility layer, which
+      hands back deserialized objects. The GPO summary only reads flat
+      properties (DisplayName, Id, Owner, GpoStatus, timestamps) and the
+      XML string from Get-GPOReport, so it is expected to work, but it
+      has not been run under PowerShell 7 yet. Verify the GPO section
+      counts match a 5.1 run before relying on a PowerShell 7 run.
 #>
 
 #requires -Version 5.1
@@ -99,8 +124,13 @@ param(
     [switch]$IncludeGpoScan
 )
 
+# Windows PowerShell 5.1 needs -NoTypeInformation to keep '#TYPE' lines out of CSV
+# files. PowerShell 7 never writes them, and 7.7+ warns that the switch is
+# obsolete, so it is only passed on 5.1 (splatted into each Export-Csv call).
+$csvTypeInfo = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
+
 $ErrorActionPreference = 'Stop'
-$script:ScriptVersion = '1.5'
+$script:ScriptVersion = '1.6'
 $script:Findings = New-Object System.Collections.ArrayList
 $script:CollectionWarnings = New-Object System.Collections.ArrayList
 $script:QueryServer = $null
@@ -679,9 +709,16 @@ function Export-CsvIfData {
         [string]$Path
     )
 
-    $rows = @($Data)
+    # Drop $null entries: @($null) is a one-element array, and while Windows
+    # PowerShell 5.1's Export-Csv silently skipped a $null row, PowerShell 7
+    # throws "Cannot bind argument to parameter 'InputObject' because it is
+    # null", which the script-level trap turned into a failed assessment.
+    $rows = @($Data | Where-Object { $null -ne $_ })
     if ((Get-ObjectCount $rows) -gt 0) {
-        $rows | Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
+        # PowerShell 7 'UTF8' writes no BOM, and Excel then misreads non-ASCII
+        # characters; 'utf8BOM' keeps the 5.1 behaviour. 'utf8BOM' does not exist in 5.1.
+        $csvEncoding = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
+        $rows | Export-Csv -Path $Path @csvTypeInfo -Encoding $csvEncoding
     }
 }
 
@@ -1437,7 +1474,20 @@ if (-not $SkipServiceChecks) {
 
     foreach ($dc in $dcInventory) {
         try {
-            $remoteServices = @(Get-WmiObject -Class Win32_Service -ComputerName $dc.HostName -ErrorAction Stop)
+            # CIM over an explicit DCOM session: works on Windows PowerShell 5.1
+            # and PowerShell 7, and does not use WinRM (Get-CimInstance
+            # -ComputerName alone would default to WSMan).
+            $cimSession = $null
+            try {
+                $cimSessionOption = New-CimSessionOption -Protocol Dcom
+                $cimSession = New-CimSession -ComputerName $dc.HostName -SessionOption $cimSessionOption -ErrorAction Stop
+                $remoteServices = @(Get-CimInstance -CimSession $cimSession -ClassName Win32_Service -ErrorAction Stop)
+            }
+            finally {
+                if ($cimSession) {
+                    Remove-CimSession -CimSession $cimSession
+                }
+            }
 
             foreach ($serviceName in $serviceNamesToCheck) {
                 $service = $remoteServices | Where-Object { $_.Name -eq $serviceName } | Select-Object -First 1

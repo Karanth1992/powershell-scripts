@@ -221,6 +221,22 @@
     Author:  K Shankar R Karanth
     Version: 1.1
 
+    Maintenance update 2026-11-28 (PowerShell 7 compatibility, no version
+    change so report file names and history retention stay on v1.1):
+    - Service checks now use Get-CimInstance over an explicit DCOM CIM
+      session (New-CimSessionOption -Protocol Dcom) instead of
+      Get-WmiObject. Get-WmiObject was removed in PowerShell 6+, so the
+      service checks failed on PowerShell 7. Plain
+      Get-CimInstance -ComputerName would have switched to WSMan/WinRM;
+      the explicit DCOM session keeps the same RPC/TCP 135 + dynamic RPC
+      firewall requirement as before.
+    - Resolve-ExceptionStatus also recognises the CIM 'Access denied' /
+      0x80070005 wording so permission failures still report as Warn.
+    - Runs on Windows PowerShell 5.1 and PowerShell 7.x (Windows).
+    - Bug fix: an IP address passed to -ComputerName produced a bogus
+      Domain value (10.0.10.20 -> "0.10.20"). The domain is now derived
+      only from host names, and is left empty for IP addresses.
+
     Version 1.1 changes:
     - Fixed a crash on every run without -SlackWebhookUrl configured:
       Assert-Configuration and Send-SlackAlertMessage both declared their
@@ -253,7 +269,7 @@
       Import-AlertState (unapproved PowerShell verbs).
 
     Requires:
-    - Windows PowerShell 5.1
+    - Windows PowerShell 5.1 or PowerShell 7.x on Windows
     - ActiveDirectory PowerShell module when `-ComputerName` is not supplied
     - WMI/DCOM access and permissions for remote service checks
     - SMB access to `SYSVOL` and `NETLOGON` when share checks are enabled
@@ -269,7 +285,8 @@
     Collection methods:
     - ActiveDirectory module cmdlets for discovery
     - Direct TCP socket checks from the monitoring host
-    - WMI/DCOM through `Get-WmiObject` for service-state checks
+    - WMI/DCOM through `Get-CimInstance` on a DCOM CIM session for
+      service-state checks
     - SMB path checks for `SYSVOL` and `NETLOGON`
 
     Safety:
@@ -527,9 +544,12 @@ function Get-TargetDomainControllers {
                 continue
             }
 
+            # Derive the domain from an FQDN only. An IP address (e.g.
+            # 10.0.10.20) used to produce the bogus domain "0.10.20".
             $domainValue = ''
-            if ($name -match '\.') {
-                $domainValue = ($name -split '\.', 2)[1]
+            $parsedAddress = $null
+            if ($name -match '\.' -and -not [System.Net.IPAddress]::TryParse($name.Trim(), [ref]$parsedAddress)) {
+                $domainValue = ($name.Trim() -split '\.', 2)[1]
             }
 
             $targets.Add([pscustomobject]@{
@@ -657,7 +677,9 @@ function Resolve-ExceptionStatus {
         [string]$Message
     )
 
-    if ($Message -match 'access is denied|unauthorized') {
+    # 'access denied' / 0x80070005 cover the CIM-over-DCOM wording, which
+    # differs from the Get-WmiObject 'Access is denied' text.
+    if ($Message -match 'access is denied|access denied|unauthorized|0x80070005') {
         return 'Warn'
     }
 
@@ -800,7 +822,20 @@ function Get-ServiceProbeResults {
 
     $probe = Invoke-ADRHWithTimeout -TimeoutMs $TimeoutMs -ArgumentList @($ComputerName, $filter) -ScriptBlock {
         param($TargetComputerName, $WmiFilter)
-        Get-WmiObject -Class Win32_Service -ComputerName $TargetComputerName -Filter $WmiFilter -ErrorAction Stop
+        # CIM over an explicit DCOM session: works in Windows PowerShell 5.1
+        # and PowerShell 7 (Get-WmiObject does not exist in 7), and does not
+        # fall back to WSMan/WinRM the way Get-CimInstance -ComputerName does.
+        $cimSession = $null
+        try {
+            $cimSessionOption = New-CimSessionOption -Protocol Dcom
+            $cimSession = New-CimSession -ComputerName $TargetComputerName -SessionOption $cimSessionOption -ErrorAction Stop
+            Get-CimInstance -CimSession $cimSession -ClassName Win32_Service -Filter $WmiFilter -ErrorAction Stop
+        }
+        finally {
+            if ($cimSession) {
+                Remove-CimSession -CimSession $cimSession
+            }
+        }
     }
 
     if ($probe.TimedOut) {
@@ -936,7 +971,7 @@ function Get-HeartbeatResult {
 
     # Skip the SMB share checks and WMI/DCOM service checks entirely when the
     # baseline TCP port they depend on already failed. Get-Item on a UNC path
-    # and Get-WmiObject have no reachability short-circuit of their own, so
+    # and the CIM/DCOM service query have no reachability short-circuit of their own, so
     # attempting them against an already-unreachable DC would just add a
     # second, redundant multi-second stall on top of the TCP timeout that
     # already proved the point - directly working against the 30-60 second

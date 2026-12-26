@@ -32,10 +32,31 @@
 .NOTES
     Author:   K Shankar R Karanth
     Website:  https://karanth.ovh
-    Version:  1.1
+    Version:  1.2
     Requires: ActiveDirectory module, GroupPolicy module,
               read access to AD and GPO objects,
               run as Domain Admin or equivalent
+
+    Version 1.2 changes (2026-11-28, PowerShell 7 compatibility, verified
+    on PowerShell 7.7 and 5.1 against a live domain):
+    - Bug fix: under PowerShell 7 the ComputerSettings, UserSettings and
+      GPOApply columns were empty and Permissions lost every trustee name
+      (", , GpoCustom, Denied: False"). GroupPolicy has no native
+      PowerShell 7 build; PowerShell 7 runs it in the Windows PowerShell
+      compatibility session and returns deserialized objects in which
+      Gpo.Computer, Gpo.User, Gpo.WmiFilter and GPPermission.Trustee are
+      only type-name strings.
+    - Those nested values are now read by Get-GPODetailMap and
+      Get-GPPermissionFlat through Invoke-GroupPolicyFlat, which on
+      PowerShell 7 runs the GroupPolicy call inside the compatibility
+      session (a local powershell.exe child process - not WinRM) and
+      returns only flat values. On 5.1 it runs in-process. Output columns
+      and formats are unchanged.
+    - A permission read failure is now a warning that names the GPO
+      instead of being silently ignored.
+
+    Runs on Windows PowerShell 5.1 or PowerShell 7.x (Windows). WinRM is
+    not used.
 #>
 <#
 .SYNOPSIS
@@ -70,6 +91,100 @@ function Get-GuidFromGpLink {
 
     [regex]::Matches($GpLink, '\{[0-9A-Fa-f-]{36}\}') |
         ForEach-Object { $_.Value.Trim('{}').ToLower() }
+}
+
+function Invoke-GroupPolicyFlat {
+    <#
+    .SYNOPSIS
+        Runs a script block that calls GroupPolicy cmdlets and returns only
+        flat values (strings, booleans, GUIDs).
+
+    .DESCRIPTION
+        GroupPolicy has no native PowerShell 7 build. PowerShell 7 loads it in
+        the Windows PowerShell compatibility session (a local powershell.exe
+        child process, "WinPSCompatSession", connected over a process pipe -
+        NOT WinRM) and hands back deserialized objects. Nested objects such as
+        Gpo.Computer, Gpo.User, Gpo.WmiFilter and GPPermission.Trustee arrive
+        as type-name strings, so .Enabled / .Name / .SidType were empty.
+
+        On PowerShell 7 the script block is therefore run INSIDE that
+        compatibility session, where the real objects exist, and flattened
+        there. On Windows PowerShell 5.1 it simply runs in-process.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$ScriptBlock,
+
+        [object[]]$ArgumentList = @()
+    )
+
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $compatSession = Get-PSSession -Name 'WinPSCompatSession' -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -eq 'Opened' } |
+            Select-Object -First 1
+        if (-not $compatSession) {
+            throw 'PowerShell 7: the Windows PowerShell compatibility session for GroupPolicy is not available. Run Import-Module GroupPolicy first.'
+        }
+        return Invoke-Command -Session $compatSession -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList
+    }
+
+    return & $ScriptBlock @ArgumentList
+}
+
+function Get-GPODetailMap {
+    # Returns @{ <gpo guid lower-case> = [pscustomobject]@{ ComputerEnabled; UserEnabled; WmiFilterName; WmiFilterPath } }
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Server
+    )
+
+    $details = @(Invoke-GroupPolicyFlat -ArgumentList $DomainName, $Server -ScriptBlock {
+            param($Domain, $DcServer)
+            Get-GPO -All -Domain $Domain -Server $DcServer -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{
+                    Id              = $_.Id.ToString().ToLower()
+                    ComputerEnabled = [bool]$_.Computer.Enabled
+                    UserEnabled     = [bool]$_.User.Enabled
+                    WmiFilterName   = if ($_.WmiFilter) { [string]$_.WmiFilter.Name } else { $null }
+                    WmiFilterPath   = if ($_.WmiFilter) { [string]$_.WmiFilter.Path } else { $null }
+                }
+            }
+        })
+
+    $map = @{}
+    foreach ($detail in $details) {
+        $map[[string]$detail.Id] = $detail
+    }
+    return $map
+}
+
+function Get-GPPermissionFlat {
+    # Returns one flat record per permission entry: TrusteeName, TrusteeSidType, Permission, Denied.
+    param(
+        [Parameter(Mandatory = $true)]
+        [guid]$Guid,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Server
+    )
+
+    @(Invoke-GroupPolicyFlat -ArgumentList $Guid, $DomainName, $Server -ScriptBlock {
+            param($GpoGuid, $Domain, $DcServer)
+            Get-GPPermission -Guid $GpoGuid -All -DomainName $Domain -Server $DcServer -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{
+                    TrusteeName    = [string]$_.Trustee.Name
+                    TrusteeSidType = [string]$_.Trustee.SidType
+                    Permission     = [string]$_.Permission
+                    Denied         = [bool]$_.Denied
+                }
+            }
+        })
 }
 
 function Get-GPOInventory {
@@ -131,24 +246,31 @@ function Get-GPOInventory {
         -Properties msWMI-Name, msWMI-Parm2 `
         -ErrorAction SilentlyContinue
 
+    # Nested GPO properties (Computer/User enabled, WMI filter) read through
+    # Invoke-GroupPolicyFlat so they survive PowerShell 7's compatibility layer.
+    $gpoDetails = Get-GPODetailMap -DomainName $DomainName -Server $pdc
+
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
 
     foreach ($gpo in $allGPOs) {
         Write-Host "Processing: $($gpo.DisplayName)" -ForegroundColor Gray
 
-        $permissions = Get-GPPermission `
-            -Guid $gpo.Id `
-            -All `
-            -DomainName $DomainName `
-            -Server $pdc `
-            -ErrorAction SilentlyContinue |
-            Select-Object `
-                @{ Name = 'Permission'; Expression = {
-                    "$($_.Trustee.Name), $($_.Trustee.SIDType), $($_.Permission), Denied: $($_.Denied)"
-                }},
-                @{ Name = 'GPOApply'; Expression = {
-                    if ($_.Permission -eq 'GpoApply') { $_.Trustee.Name }
-                }}
+        $permissions = @()
+        try {
+            $permissions = @(Get-GPPermissionFlat -Guid $gpo.Id -DomainName $DomainName -Server $pdc |
+                Select-Object `
+                    @{ Name = 'Permission'; Expression = {
+                        "$($_.TrusteeName), $($_.TrusteeSidType), $($_.Permission), Denied: $($_.Denied)"
+                    }},
+                    @{ Name = 'GPOApply'; Expression = {
+                        if ($_.Permission -eq 'GpoApply') { $_.TrusteeName }
+                    }})
+        }
+        catch {
+            Write-Warning "Could not read permissions for $($gpo.DisplayName): $($_.Exception.Message)"
+        }
+
+        $detail = $gpoDetails[$gpo.Id.ToString().ToLower()]
 
         $gpoGuid = $gpo.Id.Guid.ToString().ToLower()
 
@@ -162,11 +284,11 @@ function Get-GPOInventory {
         $wmiFilterName = $null
         $wmiQuery      = $null
 
-        if ($gpo.WmiFilter) {
-            $wmiFilterName = $gpo.WmiFilter.Name
+        if ($detail -and $detail.WmiFilterName) {
+            $wmiFilterName = $detail.WmiFilterName
 
             try {
-                $wmiFilterId = ($gpo.WmiFilter.Path -split '"')[1]
+                $wmiFilterId = ($detail.WmiFilterPath -split '"')[1]
 
                 $matchedWmiFilter = $wmiFilters |
                     Where-Object {
@@ -191,8 +313,8 @@ function Get-GPOInventory {
             CreationTime     = $gpo.CreationTime
             ModificationTime = $gpo.ModificationTime
             Links            = if ($links.Count -gt 0) { $links -join "`n" } else { "Not linked" }
-            ComputerSettings = $gpo.Computer.Enabled
-            UserSettings     = $gpo.User.Enabled
+            ComputerSettings = if ($detail) { $detail.ComputerEnabled } else { $null }
+            UserSettings     = if ($detail) { $detail.UserEnabled } else { $null }
             GPOApply         = ($permissions.GPOApply | Where-Object { $_ }) -join "`n"
             Permissions      = $permissions.Permission -join "`n"
             WmiFilter        = $wmiFilterName
